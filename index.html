@@ -218,7 +218,7 @@
   let library = emptyLibrary();
   let activeCharId = null;
   let libraryFileSha = null;
-  let remoteLibraryWritable = true;
+  let remoteLibraryWritable = false;
   const PNG_SIGNATURE = new Uint8Array([137,80,78,71,13,10,26,10]);
   const STEALTH_MAGICS = ['stealth_pngcomp','stealth_pnginfo'];
   const metaState = { ready: [], busy: false };
@@ -326,22 +326,90 @@
     return text;
   }
 
-  async function getRemoteLibrary(){
-    try{
-      const endpoint=`/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/contents/${encodePath(LIBRARY_FILE)}?ref=${encodeURIComponent(config.branch)}`;
-      const meta=await gh(endpoint,{headers:{'Accept':'application/vnd.github.object+json'}});
-      libraryFileSha=meta.sha||null;
-      const raw=await ghText(endpoint,'application/vnd.github.raw+json');
-      if(!raw.trim() && Number(meta.size||0)>0) throw new Error('library.json 내용을 읽지 못했습니다.');
-      const parsed=parseJsonStrict(raw||'{}','library.json');
-      remoteLibraryWritable=true;
-      return normalizeLibrary(parsed);
-    }catch(e){
-      if(e.status===404){ libraryFileSha=null; remoteLibraryWritable=true; return emptyLibrary(); }
-      remoteLibraryWritable=false;
-      throw e;
+async function getRemoteLibrary() {
+    remoteLibraryWritable = false;
+    libraryFileSha = null;
+
+    const repoPath = `/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}`;
+    const ref = encodeURIComponent(config.branch);
+    const endpoint = `${repoPath}/contents/${encodePath(LIBRARY_FILE)}?ref=${ref}`;
+
+    let meta;
+
+    try {
+        meta = await gh(endpoint, {
+            cache: 'no-store',
+            headers: {
+                'Accept': 'application/vnd.github.object+json'
+            }
+        });
+    } catch (e) {
+        if (e.status !== 404) throw e;
+
+        // 저장소 접근 실패와 실제 파일 누락을 구분
+        const files = await gh(
+            `${repoPath}/contents?ref=${ref}`,
+            { cache: 'no-store' }
+        );
+
+        if (
+            !Array.isArray(files) ||
+            files.length >= 1000 ||
+            files.some(file => file.path === LIBRARY_FILE)
+        ) {
+            throw new Error('library.json의 존재 여부를 안전하게 확인하지 못했습니다.');
+        }
+
+        // 실제 파일이 없는 신규 저장소
+        remoteLibraryWritable = true;
+        return emptyLibrary();
     }
-  }
+
+    if (!meta || meta.type !== 'file' || !meta.sha) {
+        throw new Error('라이브러리 파일 정보를 정상적으로 읽지 못했습니다.');
+    }
+
+    let content = meta.content;
+
+    // 일반적인 크기의 파일
+    if (meta.encoding !== 'base64' || !content) {
+        // 대용량 라이브러리는 동일한 SHA의 Blob 조회
+        const blob = await gh(
+            `${repoPath}/git/blobs/${encodeURIComponent(meta.sha)}`,
+            { cache: 'no-store' }
+        );
+
+        if (
+            blob?.encoding !== 'base64' ||
+            typeof blob.content !== 'string' ||
+            blob.sha !== meta.sha
+        ) {
+            throw new Error('라이브러리 파일 내용을 확인할 수 없습니다.');
+        }
+
+        content = blob.content;
+    }
+
+    const raw = base64ToUtf8(content.replace(/\s/g, ''));
+    const parsed = parseJsonStrict(raw, 'library.json');
+
+    // 잘못된 API 응답을 빈 라이브러리로 처리하지 않음
+    if (!parsed || !Array.isArray(parsed.characters)) {
+        throw new Error('올바른 캐릭터 데이터가 아닙니다.');
+    }
+
+    const remote = normalizeLibrary(parsed);
+
+    // 유효하지 않은 캐릭터 선택 정보 보정
+    if (!remote.characters.some(c => c.id === remote.activeCharId)) {
+        remote.activeCharId = remote.characters[0]?.id || null;
+    }
+
+    libraryFileSha = meta.sha;
+    remoteLibraryWritable = true;
+
+    return remote;
+}
 
   async function saveRemoteLibrary(message='library: update'){
     if(!remoteLibraryWritable) throw new Error('library.json을 안전하게 읽지 못한 상태라 저장을 중단했습니다. 저장소에서 다시 불러오기를 먼저 실행해주세요.');
@@ -365,43 +433,92 @@
     }
   }
 
-  async function syncFromRemote(showToastMsg=false){
-    if(!isConnected()) return;
-    // 새로고침 직후에는 이미 화면에 올린 로컬 캐시를 보호한다.
-    // 원격 library.json이 실제로 존재하고 정상 파싱된 경우에만 캐시를 교체한다.
+async function syncFromRemote(showToastMsg = false) {
+    if (!isConnected()) return false;
+
+    remoteLibraryWritable = false;
     const cached = loadLocalCache();
-    showBusy('라이브러리 불러오는 중', '저장소의 library.json을 읽고 있습니다.');
-    try{
-      const remote = await getRemoteLibrary();
-      remoteLibraryWritable=true;
 
-      // 로컬에 캐릭터가 남아 있는데 원격 library.json이 없거나 비어 있으면
-      // 새로고침 과정에서 빈 원격 목록으로 로컬 캐시를 덮어쓰지 않는다.
-      // 이전 버전에서 원격 library.json이 빈 상태로 저장된 경우도 여기서 보호한다.
-      if(cached.characters.length && (libraryFileSha === null || remote.characters.length === 0)){
-        library = cached;
-        activeCharId = cached.activeCharId || cached.characters[0]?.id || null;
+    showBusy(
+        '라이브러리 불러오는 중',
+        '저장소의 library.json을 읽고 있습니다.'
+    );
+
+    try {
+        const remote = await getRemoteLibrary();
+
+        // 기존 사용자 데이터 유실 방지
+        if (
+            cached.characters.length &&
+            (libraryFileSha === null || remote.characters.length === 0)
+        ) {
+            library = cached;
+            activeCharId =
+                cached.characters.find(c => c.id === cached.activeCharId)?.id ||
+                cached.characters[0]?.id ||
+                null;
+
+            remoteLibraryWritable = false;
+
+            render();
+
+            toast(
+                '원격 목록이 비어 있어 기존 데이터를 보호했습니다. 저장소를 확인해주세요.',
+                true
+            );
+
+            return false;
+        }
+
+        // 검증된 원격 데이터를 사용
+        library = remote;
+        activeCharId = remote.activeCharId;
+
+        // 로컬 캐시 저장 실패가 원격 조회에 영향을 주지 않음
+        try {
+            saveLocalCache();
+        } catch (cacheError) {
+            console.warn('로컬 캐시 저장 실패:', cacheError);
+        }
+
         render();
-        if(showToastMsg) toast('기존 캐릭터 목록을 유지했습니다.');
-        return;
-      }
 
-      library = remote;
-      activeCharId = remote.activeCharId || remote.characters[0]?.id || null;
-      saveLocalCache();
-      render();
-      if(showToastMsg) toast('저장소에서 라이브러리를 다시 불러왔습니다.');
-    }catch(e){
-      // 네트워크/API/파싱 실패 시에도 기존 로컬 목록을 그대로 유지한다.
-      library = cached;
-      activeCharId = cached.activeCharId || cached.characters[0]?.id || null;
-      render();
-      if(showToastMsg) toast(`저장소 불러오기 실패 · 기존 목록 유지: ${e.message || '오류'}`, true);
-      else console.warn('원격 라이브러리 동기화 실패, 로컬 캐시 유지:', e);
-    }finally{
-      hideBusy();
+        const charCount = library.characters.length;
+        const imageCount = library.characters.reduce(
+            (sum, char) => sum + char.images.length,
+            0
+        );
+
+        if (showToastMsg) {
+            toast(
+                `동기화 완료 · 캐릭터 ${charCount}개 · 이미지 ${imageCount}장`
+            );
+        }
+
+        return true;
+
+    } catch (e) {
+        remoteLibraryWritable = false;
+
+        library = cached;
+        activeCharId =
+            cached.characters.find(c => c.id === cached.activeCharId)?.id ||
+            cached.characters[0]?.id ||
+            null;
+
+        render();
+
+        toast(
+            `동기화 실패 · 기존 목록 유지: ${e.message || '오류'}`,
+            true
+        );
+
+        return false;
+
+    } finally {
+        hideBusy();
     }
-  }
+}
 
   function showBusy(title, sub){ els.busyTitle.textContent=title; els.busySub.textContent=sub; els.busy.classList.add('show'); }
   function hideBusy(){ els.busy.classList.remove('show'); }
@@ -412,6 +529,17 @@
 
   function hasRepoIdentity(){ return !!(config.owner && config.repo && config.branch); }
   function isConnected(){ return !!(hasRepoIdentity() && config.token); }
+  function ensureLibraryWritable(){
+    if(!isConnected()){
+      toast('먼저 GitHub 저장소를 연결해주세요.',true);
+      return false;
+    }
+    if(!remoteLibraryWritable){
+      toast('라이브러리가 동기화되지 않았습니다. 저장소에서 다시 불러와주세요.',true);
+      return false;
+    }
+    return true;
+  }
   function publicUrl(img){
     if(img?.path && config.owner && config.repo && config.branch){
       return `https://raw.githubusercontent.com/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/${encodeURIComponent(config.branch)}/${encodePath(img.path)}`;
@@ -560,6 +688,7 @@
   async function uploadFiles(files){
     if(!files.length) return;
     if(!isConnected()){openConnect();return}
+    if(!ensureLibraryWritable()) return;
     const char=library.characters.find(c=>c.id===activeCharId); if(!char) return;
     const invalid=files.find(f=>!f.type.startsWith('image/'));
     if(invalid){toast('이미지 파일만 등록할 수 있습니다.',true);return}
@@ -809,6 +938,7 @@
   }
 
   async function deleteImagePermanently(id){
+    if(!ensureLibraryWritable()) return;
     const char=library.characters.find(c=>c.id===activeCharId); if(!char)return;
     const img=char.images.find(i=>i.id===id); if(!img)return;
     const ok=confirm('이 이미지를 완전 삭제할까요?\n\n• library.json 목록에서 제거\n• GitHub 기본 브랜치의 실제 이미지 파일 삭제\n• 현재 버전에서 복사한 브랜치 Raw URL은 더 이상 사용할 수 없게 됩니다.\n\n※ 예전 프로토타입에서 이미 복사한 “커밋 SHA 고정 URL”은 Git 과거 기록 때문에 계속 열릴 수 있습니다.');
@@ -829,6 +959,7 @@
   }
 
   async function renameActiveCharacter(){
+    if(!ensureLibraryWritable()) return;
     const c=library.characters.find(x=>x.id===activeCharId); if(!c)return;
     const name=prompt('캐릭터 이름 변경',c.name);
     if(!name||!name.trim()||name.trim()===c.name) return;
@@ -849,6 +980,7 @@
   }
 
   async function deleteCharacterPermanently(){
+    if(!ensureLibraryWritable()) return;
     const char=library.characters.find(c=>c.id===activeCharId); if(!char)return;
     const count=char.images.length;
     const ok=confirm(`“${char.name}” 캐릭터를 완전 삭제할까요?\n\n연결된 이미지 ${count}장도 GitHub 기본 브랜치에서 함께 삭제되고 library.json에서 캐릭터가 제거됩니다.\n\n※ 예전 프로토타입에서 이미 복사한 커밋 SHA 고정 URL은 Git 과거 기록 때문에 계속 열릴 수 있습니다.`);
@@ -922,6 +1054,7 @@
   });
   els.charForm.addEventListener('submit', async e=>{
     e.preventDefault();
+    if(!ensureLibraryWritable()) return;
     const name=els.charNameInput.value.trim();
     if(!name) return;
     const backup = JSON.stringify(library);
